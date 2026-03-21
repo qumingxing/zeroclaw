@@ -19,6 +19,7 @@ use axum::{
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
 use serde::Deserialize;
 
 /// The sub-protocol we support for the chat WebSocket.
@@ -131,6 +132,19 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: Option<St
     };
     agent.set_memory_session_id(session_id.clone());
 
+    // Inject MCP tools from AppState into this agent session
+    if !state.mcp_eager_tools.is_empty() {
+        let extra: Vec<Box<dyn crate::tools::Tool>> = state
+            .mcp_eager_tools
+            .iter()
+            .map(|t| Box::new(crate::tools::ArcToolRef(std::sync::Arc::clone(t))) as Box<dyn crate::tools::Tool>)
+            .collect();
+        agent.extend_tools(extra);
+    }
+    if !state.mcp_deferred_section.is_empty() {
+        agent.set_system_prompt_suffix(state.mcp_deferred_section.clone());
+    }
+
     while let Some(msg) = receiver.next().await {
         let msg = match msg {
             Ok(Message::Text(text)) => text,
@@ -173,17 +187,49 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: Option<St
             "model": state.model,
         }));
 
-        // Multi-turn chat via persistent Agent (history is maintained across turns)
-        match agent.turn(&content).await {
+        // Stream chunks to the WebSocket client as they arrive.
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<crate::providers::traits::StreamChunk>(64);
+
+        let turn_fut = agent.turn_streaming(&content, chunk_tx);
+        tokio::pin!(turn_fut);
+
+        let mut turn_result: Option<Result<String, anyhow::Error>> = None;
+
+        loop {
+            tokio::select! {
+                chunk = chunk_rx.recv() => {
+                    match chunk {
+                        Some(c) if !c.delta.is_empty() => {
+                            let msg = serde_json::json!({"type": "chunk", "content": c.delta});
+                            let _ = sender.send(Message::Text(msg.to_string().into())).await;
+                        }
+                        Some(_) => {}
+                        None => {
+                            // Channel closed — turn is done; drain the future.
+                            turn_result = Some((&mut turn_fut).await);
+                            break;
+                        }
+                    }
+                }
+                result = &mut turn_fut, if turn_result.is_none() => {
+                    turn_result = Some(result);
+                    // Drain remaining chunks.
+                    while let Ok(c) = chunk_rx.try_recv() {
+                        if !c.delta.is_empty() {
+                            let msg = serde_json::json!({"type": "chunk", "content": c.delta});
+                            let _ = sender.send(Message::Text(msg.to_string().into())).await;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        match turn_result.unwrap_or_else(|| Err(anyhow::anyhow!("turn_streaming did not complete"))) {
             Ok(response) => {
-                // Send the full response as a done message
-                let done = serde_json::json!({
-                    "type": "done",
-                    "full_response": response,
-                });
+                let done = serde_json::json!({"type": "done", "full_response": response});
                 let _ = sender.send(Message::Text(done.to_string().into())).await;
 
-                // Broadcast agent_end event
                 let _ = state.event_tx.send(serde_json::json!({
                     "type": "agent_end",
                     "provider": provider_label,
@@ -192,13 +238,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: Option<St
             }
             Err(e) => {
                 let sanitized = crate::providers::sanitize_api_error(&e.to_string());
-                let err = serde_json::json!({
-                    "type": "error",
-                    "message": sanitized,
-                });
+                let err = serde_json::json!({"type": "error", "message": sanitized});
                 let _ = sender.send(Message::Text(err.to_string().into())).await;
 
-                // Broadcast error event
                 let _ = state.event_tx.send(serde_json::json!({
                     "type": "error",
                     "component": "ws_chat",

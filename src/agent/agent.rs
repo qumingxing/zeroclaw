@@ -7,6 +7,9 @@ use crate::config::Config;
 use crate::memory::{self, Memory, MemoryCategory};
 use crate::observability::{self, Observer, ObserverEvent};
 use crate::providers::{self, ChatMessage, ChatRequest, ConversationMessage, Provider};
+use crate::providers::traits::{StreamChunk, StreamOptions};
+use futures_util::StreamExt as FuturesStreamExt;
+use tokio::sync::mpsc;
 use crate::runtime;
 use crate::security::SecurityPolicy;
 use crate::tools::{self, Tool, ToolSpec};
@@ -40,6 +43,7 @@ pub struct Agent {
     route_model_by_hint: HashMap<String, String>,
     allowed_tools: Option<Vec<String>>,
     response_cache: Option<Arc<crate::memory::response_cache::ResponseCache>>,
+    system_prompt_suffix: String,
 }
 
 pub struct AgentBuilder {
@@ -64,6 +68,7 @@ pub struct AgentBuilder {
     route_model_by_hint: Option<HashMap<String, String>>,
     allowed_tools: Option<Vec<String>>,
     response_cache: Option<Arc<crate::memory::response_cache::ResponseCache>>,
+    system_prompt_suffix: Option<String>,
 }
 
 impl AgentBuilder {
@@ -90,6 +95,7 @@ impl AgentBuilder {
             route_model_by_hint: None,
             allowed_tools: None,
             response_cache: None,
+            system_prompt_suffix: None,
         }
     }
 
@@ -257,6 +263,7 @@ impl AgentBuilder {
             route_model_by_hint: self.route_model_by_hint.unwrap_or_default(),
             allowed_tools: allowed,
             response_cache: self.response_cache,
+            system_prompt_suffix: self.system_prompt_suffix.unwrap_or_default(),
         })
     }
 }
@@ -276,6 +283,19 @@ impl Agent {
 
     pub fn set_memory_session_id(&mut self, session_id: Option<String>) {
         self.memory_session_id = session_id;
+    }
+
+    /// Append extra tools (e.g. MCP wrappers) after construction.
+    pub fn extend_tools(&mut self, extra: Vec<Box<dyn Tool>>) {
+        for t in &extra {
+            self.tool_specs.push(t.spec());
+        }
+        self.tools.extend(extra);
+    }
+
+    /// Append a suffix to the system prompt (e.g. MCP deferred tool stubs section).
+    pub fn set_system_prompt_suffix(&mut self, suffix: String) {
+        self.system_prompt_suffix = suffix;
     }
 
     pub fn from_config(config: &Config) -> Result<Self> {
@@ -435,7 +455,12 @@ impl Agent {
             identity_config: Some(&self.identity_config),
             dispatcher_instructions: &instructions,
         };
-        self.prompt_builder.build(&ctx)
+        let mut prompt = self.prompt_builder.build(&ctx)?;
+        if !self.system_prompt_suffix.is_empty() {
+            prompt.push('\n');
+            prompt.push_str(&self.system_prompt_suffix);
+        }
+        Ok(prompt)
     }
 
     async fn execute_tool_call(&self, call: &ParsedToolCall) -> ToolExecutionResult {
@@ -663,6 +688,129 @@ impl Agent {
                 text: response.text.clone(),
                 tool_calls: response.tool_calls.clone(),
                 reasoning_content: response.reasoning_content.clone(),
+            });
+
+            let results = self.execute_tools(&calls).await;
+            let formatted = self.tool_dispatcher.format_results(&results);
+            self.history.push(formatted);
+            self.trim_history();
+        }
+
+        anyhow::bail!(
+            "Agent exceeded maximum tool iterations ({})",
+            self.config.max_tool_iterations
+        )
+    }
+
+    /// Like `turn`, but streams LLM text chunks via `chunk_tx` as they arrive.
+    ///
+    /// Streams text chunks in real time for providers that support streaming.
+    /// Falls back to a single non-streaming call only when the provider does
+    /// not support streaming at all.
+    pub async fn turn_streaming(
+        &mut self,
+        user_message: &str,
+        chunk_tx: mpsc::Sender<StreamChunk>,
+    ) -> Result<String> {
+        // Only fall back when the provider has no streaming support at all.
+        if !self.provider.supports_streaming() {
+            let result = self.turn(user_message).await?;
+            let _ = chunk_tx.send(StreamChunk::delta(result.clone())).await;
+            return Ok(result);
+        }
+
+        // --- same setup as turn() ---
+        if self.history.is_empty() {
+            let system_prompt = self.build_system_prompt()?;
+            self.history
+                .push(ConversationMessage::Chat(ChatMessage::system(system_prompt)));
+        }
+
+        if self.auto_save {
+            let _ = self
+                .memory
+                .store(
+                    "user_msg",
+                    user_message,
+                    MemoryCategory::Conversation,
+                    self.memory_session_id.as_deref(),
+                )
+                .await;
+        }
+
+        let context = self
+            .memory_loader
+            .load_context(
+                self.memory.as_ref(),
+                user_message,
+                self.memory_session_id.as_deref(),
+            )
+            .await
+            .unwrap_or_default();
+
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
+        let enriched = if context.is_empty() {
+            format!("[{now}] {user_message}")
+        } else {
+            format!("{context}[{now}] {user_message}")
+        };
+
+        self.history
+            .push(ConversationMessage::Chat(ChatMessage::user(enriched)));
+
+        let effective_model = self.classify_model(user_message);
+
+        for _ in 0..self.config.max_tool_iterations {
+            let messages = self.tool_dispatcher.to_provider_messages(&self.history);
+
+            let mut stream = self.provider.stream_chat_with_history(
+                &messages,
+                &effective_model,
+                self.temperature,
+                StreamOptions::new(true),
+            );
+
+            let mut accumulated = String::new();
+            while let Some(chunk_result) = FuturesStreamExt::next(&mut stream).await {
+                match chunk_result {
+                    Ok(chunk) if !chunk.delta.is_empty() => {
+                        accumulated.push_str(&chunk.delta);
+                        let _ = chunk_tx.send(StreamChunk::delta(chunk.delta)).await;
+                    }
+                    Ok(_) => {}
+                    Err(e) => return Err(anyhow::anyhow!("Streaming error: {e}")),
+                }
+            }
+
+            // Reuse the XML dispatcher's parse_response by wrapping accumulated text.
+            let fake_response = crate::providers::ChatResponse {
+                text: Some(accumulated.clone()),
+                tool_calls: vec![],
+                usage: None,
+                reasoning_content: None,
+            };
+            let (text, calls) = self.tool_dispatcher.parse_response(&fake_response);
+
+            if calls.is_empty() {
+                let final_text = if text.is_empty() { accumulated } else { text };
+                self.history
+                    .push(ConversationMessage::Chat(ChatMessage::assistant(
+                        final_text.clone(),
+                    )));
+                self.trim_history();
+                return Ok(final_text);
+            }
+
+            if !text.is_empty() {
+                self.history
+                    .push(ConversationMessage::Chat(ChatMessage::assistant(
+                        text.clone(),
+                    )));
+            }
+            self.history.push(ConversationMessage::AssistantToolCalls {
+                text: Some(accumulated),
+                tool_calls: vec![],
+                reasoning_content: None,
             });
 
             let results = self.execute_tools(&calls).await;

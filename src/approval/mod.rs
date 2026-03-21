@@ -121,13 +121,23 @@ impl ApprovalManager {
             return false;
         }
 
+        // MCP tools (name contains "__") are user-configured external integrations
+        // and are always auto-approved — the user opted in by adding them to config.
+        if tool_name.contains("__") {
+            return false;
+        }
+
         // always_ask overrides everything.
         if self.always_ask.contains(tool_name) {
             return true;
         }
 
-        // auto_approve skips the prompt.
-        if self.auto_approve.contains(tool_name) {
+        // auto_approve skips the prompt (supports trailing wildcard, e.g. "mcp_foo__*").
+        if self.auto_approve.contains(tool_name)
+            || self.auto_approve.iter().any(|pat| {
+                pat.ends_with('*') && tool_name.starts_with(&pat[..pat.len() - 1])
+            })
+        {
             return false;
         }
 

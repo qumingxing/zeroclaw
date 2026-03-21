@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ZeroClaw",
+  "version": "0.1.0",
+  "identifier": "com.zeroclaw.desktop",
+  "build": {},
+  "app": {
+    "windows": [
+      {
+        "title": "ZeroClaw",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 600,
+        "url": "about:blank",
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.icns"
+    ],
+    "resources": {
+      "../target/release/zeroclaw": "zeroclaw",
+      "../.zeroclaw": ".zeroclaw"
+    },
+    "macOS": {
+      "minimumSystemVersion": "10.15"
+    }
+  }
+}
