@@ -128,6 +128,8 @@ pub struct StreamChunk {
     pub is_final: bool,
     /// Approximate token count for this chunk (estimated).
     pub token_count: usize,
+    /// Tool calls from the LLM (only populated on the final chunk).
+    pub tool_calls: Vec<ToolCall>,
 }
 
 impl StreamChunk {
@@ -137,15 +139,27 @@ impl StreamChunk {
             delta: text.into(),
             is_final: false,
             token_count: 0,
+            tool_calls: vec![],
         }
     }
 
-    /// Create a final chunk.
+    /// Create a final chunk, optionally carrying accumulated tool calls.
     pub fn final_chunk() -> Self {
         Self {
             delta: String::new(),
             is_final: true,
             token_count: 0,
+            tool_calls: vec![],
+        }
+    }
+
+    /// Create a final chunk with tool calls.
+    pub fn final_with_tool_calls(tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            delta: String::new(),
+            is_final: true,
+            token_count: 0,
+            tool_calls,
         }
     }
 
@@ -155,6 +169,7 @@ impl StreamChunk {
             delta: message.into(),
             is_final: true,
             token_count: 0,
+            tool_calls: vec![],
         }
     }
 
@@ -166,12 +181,14 @@ impl StreamChunk {
 }
 
 /// Options for streaming chat requests.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct StreamOptions {
     /// Whether to enable streaming (default: true).
     pub enabled: bool,
     /// Whether to include token counts in chunks.
     pub count_tokens: bool,
+    /// Tool specs to send to the LLM (native tool calling).
+    pub tools: Option<Vec<ToolSpec>>,
 }
 
 impl StreamOptions {
@@ -180,12 +197,19 @@ impl StreamOptions {
         Self {
             enabled,
             count_tokens: false,
+            tools: None,
         }
     }
 
     /// Enable token counting.
     pub fn with_token_count(mut self) -> Self {
         self.count_tokens = true;
+        self
+    }
+
+    /// Attach tool specs to be sent to the LLM.
+    pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
+        self.tools = Some(tools);
         self
     }
 }

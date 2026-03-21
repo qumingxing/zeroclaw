@@ -19,8 +19,8 @@ use axum::{
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
 use serde::Deserialize;
+use tokio::sync::mpsc;
 
 /// The sub-protocol we support for the chat WebSocket.
 const WS_PROTOCOL: &str = "zeroclaw.v1";
@@ -122,7 +122,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: Option<St
 
     // Build a persistent Agent for this connection so history is maintained across turns.
     let config = state.config.lock().clone();
-    let mut agent = match crate::agent::Agent::from_config(&config) {
+    let mut agent = match crate::agent::Agent::from_config(&config).await {
         Ok(a) => a,
         Err(e) => {
             let err = serde_json::json!({"type": "error", "message": format!("Failed to initialise agent: {e}")});
@@ -131,19 +131,6 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: Option<St
         }
     };
     agent.set_memory_session_id(session_id.clone());
-
-    // Inject MCP tools from AppState into this agent session
-    if !state.mcp_eager_tools.is_empty() {
-        let extra: Vec<Box<dyn crate::tools::Tool>> = state
-            .mcp_eager_tools
-            .iter()
-            .map(|t| Box::new(crate::tools::ArcToolRef(std::sync::Arc::clone(t))) as Box<dyn crate::tools::Tool>)
-            .collect();
-        agent.extend_tools(extra);
-    }
-    if !state.mcp_deferred_section.is_empty() {
-        agent.set_system_prompt_suffix(state.mcp_deferred_section.clone());
-    }
 
     while let Some(msg) = receiver.next().await {
         let msg = match msg {
@@ -188,7 +175,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: Option<St
         }));
 
         // Stream chunks to the WebSocket client as they arrive.
-        let (chunk_tx, mut chunk_rx) = mpsc::channel::<crate::providers::traits::StreamChunk>(64);
+        let (chunk_tx, mut chunk_rx) =
+            mpsc::channel::<crate::providers::traits::StreamChunk>(64);
 
         let turn_fut = agent.turn_streaming(&content, chunk_tx);
         tokio::pin!(turn_fut);
@@ -205,7 +193,6 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: Option<St
                         }
                         Some(_) => {}
                         None => {
-                            // Channel closed — turn is done; drain the future.
                             turn_result = Some((&mut turn_fut).await);
                             break;
                         }
@@ -213,7 +200,6 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: Option<St
                 }
                 result = &mut turn_fut, if turn_result.is_none() => {
                     turn_result = Some(result);
-                    // Drain remaining chunks.
                     while let Ok(c) = chunk_rx.try_recv() {
                         if !c.delta.is_empty() {
                             let msg = serde_json::json!({"type": "chunk", "content": c.delta});
@@ -225,8 +211,18 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: Option<St
             }
         }
 
-        match turn_result.unwrap_or_else(|| Err(anyhow::anyhow!("turn_streaming did not complete"))) {
+        let session_key = session_id.as_deref().unwrap_or("default");
+
+        match turn_result
+            .unwrap_or_else(|| Err(anyhow::anyhow!("turn_streaming did not complete")))
+        {
             Ok(response) => {
+                // Persist assistant response
+                if let Some(ref backend) = state.session_backend {
+                    let assistant_msg = crate::providers::ChatMessage::assistant(&response);
+                    let _ = backend.append(session_key, &assistant_msg);
+                }
+
                 let done = serde_json::json!({"type": "done", "full_response": response});
                 let _ = sender.send(Message::Text(done.to_string().into())).await;
 
