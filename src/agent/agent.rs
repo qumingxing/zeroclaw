@@ -8,9 +8,6 @@ use crate::i18n::ToolDescriptions;
 use crate::memory::{self, Memory, MemoryCategory};
 use crate::observability::{self, Observer, ObserverEvent};
 use crate::providers::{self, ChatMessage, ChatRequest, ConversationMessage, Provider};
-use crate::providers::traits::{StreamChunk, StreamOptions};
-use futures_util::StreamExt as FuturesStreamExt;
-use tokio::sync::mpsc;
 use crate::runtime;
 use crate::security::SecurityPolicy;
 use crate::tools::{self, Tool, ToolSpec};
@@ -44,11 +41,12 @@ pub struct Agent {
     route_model_by_hint: HashMap<String, String>,
     allowed_tools: Option<Vec<String>>,
     response_cache: Option<Arc<crate::memory::response_cache::ResponseCache>>,
-    system_prompt_suffix: String,
     tool_descriptions: Option<ToolDescriptions>,
     /// Pre-rendered security policy summary injected into the system prompt
     /// so the LLM knows the concrete constraints before making tool calls.
     security_summary: Option<String>,
+    /// Autonomy level from config; controls safety prompt instructions.
+    autonomy_level: crate::security::AutonomyLevel,
 }
 
 pub struct AgentBuilder {
@@ -75,7 +73,7 @@ pub struct AgentBuilder {
     response_cache: Option<Arc<crate::memory::response_cache::ResponseCache>>,
     tool_descriptions: Option<ToolDescriptions>,
     security_summary: Option<String>,
-    system_prompt_suffix: Option<String>,
+    autonomy_level: Option<crate::security::AutonomyLevel>,
 }
 
 impl AgentBuilder {
@@ -102,9 +100,9 @@ impl AgentBuilder {
             route_model_by_hint: None,
             allowed_tools: None,
             response_cache: None,
-            system_prompt_suffix: None,
             tool_descriptions: None,
             security_summary: None,
+            autonomy_level: None,
         }
     }
 
@@ -232,6 +230,11 @@ impl AgentBuilder {
         self
     }
 
+    pub fn autonomy_level(mut self, level: crate::security::AutonomyLevel) -> Self {
+        self.autonomy_level = Some(level);
+        self
+    }
+
     pub fn build(self) -> Result<Agent> {
         let mut tools = self
             .tools
@@ -284,7 +287,9 @@ impl AgentBuilder {
             response_cache: self.response_cache,
             tool_descriptions: self.tool_descriptions,
             security_summary: self.security_summary,
-            system_prompt_suffix: self.system_prompt_suffix.unwrap_or_default(),
+            autonomy_level: self
+                .autonomy_level
+                .unwrap_or(crate::security::AutonomyLevel::Supervised),
         })
     }
 }
@@ -304,19 +309,6 @@ impl Agent {
 
     pub fn set_memory_session_id(&mut self, session_id: Option<String>) {
         self.memory_session_id = session_id;
-    }
-
-    /// Append extra tools (e.g. MCP wrappers) after construction.
-    pub fn extend_tools(&mut self, extra: Vec<Box<dyn Tool>>) {
-        for t in &extra {
-            self.tool_specs.push(t.spec());
-        }
-        self.tools.extend(extra);
-    }
-
-    /// Append a suffix to the system prompt (e.g. MCP deferred tool stubs section).
-    pub fn set_system_prompt_suffix(&mut self, suffix: String) {
-        self.system_prompt_suffix = suffix;
     }
 
     /// Hydrate the agent with prior chat messages (e.g. from a session backend).
@@ -367,7 +359,7 @@ impl Agent {
             None
         };
 
-        let (mut tools, _delegate_handle) = tools::all_tools_with_runtime(
+        let (mut tools, delegate_handle, _reaction_handle) = tools::all_tools_with_runtime(
             Arc::new(config.clone()),
             &security,
             runtime,
@@ -381,9 +373,13 @@ impl Agent {
             &config.agents,
             config.api_key.as_deref(),
             config,
+            None,
         );
 
         // ── Wire MCP tools (non-fatal) ─────────────────────────────
+        // Replicates the same MCP initialization logic used in the CLI
+        // and webhook paths (loop_.rs) so that the WebSocket/daemon UI
+        // path also has access to MCP tools.
         if config.mcp.enabled && !config.mcp.servers.is_empty() {
             tracing::info!(
                 "Initializing MCP client — {} server(s) configured",
@@ -420,7 +416,7 @@ impl Agent {
                                         def,
                                         std::sync::Arc::clone(&registry),
                                     ));
-                                if let Some(ref handle) = _delegate_handle {
+                                if let Some(ref handle) = delegate_handle {
                                     handle.write().push(std::sync::Arc::clone(&wrapper));
                                 }
                                 tools.push(Box::new(tools::ArcToolRef(wrapper)));
@@ -515,6 +511,7 @@ impl Agent {
             .skills_prompt_mode(config.skills.prompt_injection_mode)
             .auto_save(config.memory.auto_save)
             .security_summary(Some(security.prompt_summary()))
+            .autonomy_level(config.autonomy.level)
             .build()
     }
 
@@ -557,13 +554,9 @@ impl Agent {
             dispatcher_instructions: &instructions,
             tool_descriptions: self.tool_descriptions.as_ref(),
             security_summary: self.security_summary.clone(),
+            autonomy_level: self.autonomy_level,
         };
-        let mut prompt = self.prompt_builder.build(&ctx)?;
-        if !self.system_prompt_suffix.is_empty() {
-            prompt.push('\n');
-            prompt.push_str(&self.system_prompt_suffix);
-        }
-        Ok(prompt)
+        self.prompt_builder.build(&ctx)
     }
 
     async fn execute_tool_call(&self, call: &ParsedToolCall) -> ToolExecutionResult {
@@ -791,145 +784,6 @@ impl Agent {
                 text: response.text.clone(),
                 tool_calls: response.tool_calls.clone(),
                 reasoning_content: response.reasoning_content.clone(),
-            });
-
-            let results = self.execute_tools(&calls).await;
-            let formatted = self.tool_dispatcher.format_results(&results);
-            self.history.push(formatted);
-            self.trim_history();
-        }
-
-        anyhow::bail!(
-            "Agent exceeded maximum tool iterations ({})",
-            self.config.max_tool_iterations
-        )
-    }
-
-    /// Like `turn`, but streams LLM text chunks via `chunk_tx` as they arrive.
-    ///
-    /// Streams text chunks in real time for providers that support streaming.
-    /// Falls back to a single non-streaming call only when the provider does
-    /// not support streaming at all.
-    pub async fn turn_streaming(
-        &mut self,
-        user_message: &str,
-        chunk_tx: mpsc::Sender<StreamChunk>,
-    ) -> Result<String> {
-        // Only fall back when the provider has no streaming support at all.
-        if !self.provider.supports_streaming() {
-            let result = self.turn(user_message).await?;
-            let _ = chunk_tx.send(StreamChunk::delta(result.clone())).await;
-            return Ok(result);
-        }
-
-        // --- same setup as turn() ---
-        if self.history.is_empty() {
-            let system_prompt = self.build_system_prompt()?;
-            self.history
-                .push(ConversationMessage::Chat(ChatMessage::system(system_prompt)));
-        }
-
-        if self.auto_save {
-            let _ = self
-                .memory
-                .store(
-                    "user_msg",
-                    user_message,
-                    MemoryCategory::Conversation,
-                    self.memory_session_id.as_deref(),
-                )
-                .await;
-        }
-
-        let context = self
-            .memory_loader
-            .load_context(
-                self.memory.as_ref(),
-                user_message,
-                self.memory_session_id.as_deref(),
-            )
-            .await
-            .unwrap_or_default();
-
-        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
-        let enriched = if context.is_empty() {
-            format!("[{now}] {user_message}")
-        } else {
-            format!("{context}[{now}] {user_message}")
-        };
-
-        self.history
-            .push(ConversationMessage::Chat(ChatMessage::user(enriched)));
-
-        let effective_model = self.classify_model(user_message);
-
-        for _ in 0..self.config.max_tool_iterations {
-            let messages = self.tool_dispatcher.to_provider_messages(&self.history);
-
-            let stream_opts = if self.tool_dispatcher.should_send_tool_specs() {
-                StreamOptions::new(true).with_tools(self.tool_specs.clone())
-            } else {
-                StreamOptions::new(true)
-            };
-
-            let mut stream = self.provider.stream_chat_with_history(
-                &messages,
-                &effective_model,
-                self.temperature,
-                stream_opts,
-            );
-
-            let mut accumulated = String::new();
-            let mut final_tool_calls = vec![];
-            while let Some(chunk_result) = FuturesStreamExt::next(&mut stream).await {
-                match chunk_result {
-                    Ok(chunk) if chunk.is_final => {
-                        final_tool_calls = chunk.tool_calls;
-                    }
-                    Ok(chunk) if !chunk.delta.is_empty() => {
-                        accumulated.push_str(&chunk.delta);
-                        let _ = chunk_tx.send(StreamChunk::delta(chunk.delta)).await;
-                    }
-                    Ok(_) => {}
-                    Err(e) => return Err(anyhow::anyhow!("Streaming error: {e}")),
-                }
-            }
-
-            let fake_response = crate::providers::ChatResponse {
-                text: Some(accumulated.clone()),
-                tool_calls: final_tool_calls
-                    .into_iter()
-                    .map(|tc| crate::providers::traits::ToolCall {
-                        id: tc.id,
-                        name: tc.name,
-                        arguments: tc.arguments,
-                    })
-                    .collect(),
-                usage: None,
-                reasoning_content: None,
-            };
-            let (text, calls) = self.tool_dispatcher.parse_response(&fake_response);
-
-            if calls.is_empty() {
-                let final_text = if text.is_empty() { accumulated } else { text };
-                self.history
-                    .push(ConversationMessage::Chat(ChatMessage::assistant(
-                        final_text.clone(),
-                    )));
-                self.trim_history();
-                return Ok(final_text);
-            }
-
-            if !text.is_empty() {
-                self.history
-                    .push(ConversationMessage::Chat(ChatMessage::assistant(
-                        text.clone(),
-                    )));
-            }
-            self.history.push(ConversationMessage::AssistantToolCalls {
-                text: Some(accumulated),
-                tool_calls: fake_response.tool_calls.clone(),
-                reasoning_content: None,
             });
 
             let results = self.execute_tools(&calls).await;
@@ -1337,7 +1191,9 @@ mod tests {
             .extra_headers
             .insert("X-Title".to_string(), "zeroclaw-web".to_string());
 
-        let mut agent = Agent::from_config(&config).await.expect("agent from config");
+        let mut agent = Agent::from_config(&config)
+            .await
+            .expect("agent from config");
         let response = agent.turn("hello").await.expect("agent turn");
 
         assert_eq!(response, "hello from mock");
